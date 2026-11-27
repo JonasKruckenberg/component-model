@@ -4,3 +4,10 @@
 ./async/big-interleaving-test.wast
 ./async/forward.wast
 ./async/exit-without-resolving.wast
+./zones/blame.wast
+./zones/drop-while-copying.wast
+./zones/fallible.wast
+./zones/forwarded-borrow.wast
+./zones/interrupted-copy.wast
+./zones/stream.wast
+./zones/threadless-task.wast
