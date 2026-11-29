@@ -177,33 +177,96 @@ class FutureType(ValType):
 
 # START
 
-def trap():
-  current_instance().store.lock_down()
+def trap(blamed = None):
+  (blamed or current_instance()).zone.lock_down()
   raise Trap()
 
-def trap_if(cond):
+def trap_if(cond, blamed = None):
   if cond:
-    trap()
+    trap(blamed)
 
 ## Component Instances
 
+class Zone:
+  store: Store
+  parent: Optional[Zone]
+  lockdown: bool
+
+  def __init__(self, parent = None):
+    self.store = parent.store if parent else self
+    self.parent = parent
+    self.lockdown = False
+
+  def is_locked_down(self):
+    return self.lockdown or (self.parent is not None and self.parent.is_locked_down())
+
+  def lock_down(self):
+    if not self.is_locked_down():
+      live = [inst for inst in self.store.instances if not inst.is_locked_down()]
+      self.lockdown = True
+      instances = [inst for inst in live if inst.is_locked_down()]
+      for inst in instances:
+        inst.lock_down()
+      self.store.detaching.append(instances)
+
 class ComponentInstance:
   store: Store
+  zone: Zone
   handles: Table[ResourceHandle | Waitable | WaitableSet | ErrorContext]
   threads: Table[Thread]
+  tasks: set[Task]
+  subtasks: set[Subtask]
   may_leave: bool
   backpressure: int
   num_waiting_to_enter: int
   exclusive_thread: Optional[Thread]
 
-  def __init__(self, store):
+  def __init__(self, store, zone = None):
     self.store = store
-    self.handles = Table()
-    self.threads = Table()
+    self.zone = zone or store
+    store.instances.append(self)
+    self.handles = Table(self)
+    self.threads = Table(self)
+    self.tasks = set()
+    self.subtasks = set()
     self.may_leave = True
     self.backpressure = 0
     self.num_waiting_to_enter = 0
     self.exclusive_thread = None
+
+  def is_locked_down(self):
+    return self.zone.is_locked_down()
+
+  def lock_down(self):
+    for thread in list(self.store.waiting):
+      if thread.task.inst is self:
+        thread.stop_waiting()
+    for h in self.handles:
+      if isinstance(h, End):
+        h.state, h.buffer, h.has_sync_waiter = End.State.IDLE, None, False
+        h.drop()
+    self.cancel_tasks()
+
+  def cancel_tasks(self):
+    for subtask in [s for s in self.subtasks if s.resolved()]:
+      subtask.deliver_resolve()
+    lent = { h.borrow_scope for s in self.subtasks for h in s.lenders }
+    for task in list(self.tasks):
+      if task not in lent:
+        task.resolve(None)
+
+  def detach(self):
+    for subtask in [s for s in self.subtasks if not (s.resolved() or s.cancellation_requested)]:
+      subtask.cancellation_requested = True
+      subtask.on_cancel()
+    self.cancel_tasks()
+    for i, h in enumerate(self.handles.array):
+      if isinstance(h, ResourceHandle) and h.own and h.num_lends == 0:
+        self.handles.remove(i)
+        if h.rt.dtor is not None:
+          dtor = self.store.lift(lambda _: h.rt.dtor([h.rep_val]), FuncType([], []), CanonicalOptions(), h.rt.impl_inst)
+          self.store.invoke(dtor, lambda: [], lambda _: None)
+    return not self.subtasks
 
 ## Concurrency
 
@@ -217,7 +280,7 @@ class Handler:
   lock: threading.Lock
   current_thread: Thread
   cont: Optional[Continuation]
-  result: Optional[Thread] | Trap
+  result: Optional[Thread]
 
 thread_local_handler = threading.local()
 
@@ -234,13 +297,14 @@ def cont_new(f: Callable[[], Optional[Thread]]) -> Continuation:
     thread_local_handler.value = cont.handler
     try:
       result = f()
-    except Trap as t:
-      result = t
+    except Trap:
+      assert(current_instance().is_locked_down())
+      result = None
     handler = thread_local_handler.value
     handler.cont = None
     handler.result = result
     handler.lock.release()
-  threading.Thread(target = thread_base).start()
+  threading.Thread(target = thread_base, daemon = True).start()
   return cont
 
 def resume(cont: Continuation, current_thread: Thread) -> \
@@ -251,8 +315,6 @@ def resume(cont: Continuation, current_thread: Thread) -> \
   cont.handler = handler
   cont.lock.release()
   handler.lock.acquire()
-  if isinstance(handler.result, Trap):
-    raise handler.result
   return (handler.cont, handler.result)
 
 def block(switch_to: Optional[Thread] = None):
@@ -335,6 +397,8 @@ class Thread:
       cont = thread.cont
       thread.cont = 'running'
       (thread.cont, thread) = resume(cont, thread)
+    if self.task.inst.store.is_locked_down():
+      raise Trap()
     assert(self.blocked() or self.exited())
 
   def suspend(self):
@@ -415,6 +479,7 @@ class Task:
     self.state = Task.State.INITIAL
     self.num_borrows = 0
     self.implicit_thread = None
+    inst.tasks.add(self)
 
   def needs_exclusive(self):
     assert(self.ft.async_)
@@ -422,6 +487,9 @@ class Task:
 
   def enter_implicit_thread(self):
     assert(self.state == Task.State.INITIAL)
+    if self.inst.is_locked_down():
+      self.resolve(None)
+      return False
     self.implicit_thread = current_thread()
     if self.ft.async_:
       def has_backpressure():
@@ -468,38 +536,49 @@ class Task:
     else:
       return False
 
-  def start(self) -> list[any]:
+  def start(self) -> Optional[list[any]]:
     assert(self.state == Task.State.INITIAL)
     self.state = Task.State.STARTED
-    return self.on_start()
+    return self.call_caller(self.on_start)
 
   def return_(self, result):
     trap_if(self.state == Task.State.RESOLVED)
     trap_if(self.num_borrows > 0)
     assert(result is not None)
-    self.on_resolve(result)
-    self.state = Task.State.RESOLVED
+    self.resolve(result)
 
   def cancel(self):
     trap_if(self.state != Task.State.CANCEL_DELIVERED)
     trap_if(self.num_borrows > 0)
-    self.on_resolve(None)
+    self.resolve(None)
+
+  def resolve(self, result):
+    self.call_caller(self.on_resolve, result)
     self.state = Task.State.RESOLVED
+    self.inst.tasks.discard(self)
+
+  def call_caller(self, f, *args):
+    try:
+      return f(*args)
+    except Trap:
+      if self.inst.is_locked_down():
+        raise
+      self.resolve(None)
 
 ## Embedding API
 
-class Store:
+class Store(Zone):
+  instances: list[ComponentInstance]
+  detaching: list[list[ComponentInstance]]
   waiting: list[Thread]
   nesting_depth: int
-  lockdown: bool
 
   def __init__(self):
+    Zone.__init__(self)
+    self.instances = []
+    self.detaching = []
     self.waiting = []
     self.nesting_depth = 0
-    self.lockdown = False
-
-  def is_locked_down(self):
-    return self.lockdown
 
   def lock_down(self):
     self.lockdown = True
@@ -539,6 +618,11 @@ class Store:
     assert(not self.lockdown)
     assert(self.nesting_depth == 0)
     self.nesting_depth += 1
+    for instances in list(self.detaching):
+      if all([inst.detach() for inst in instances]):
+        self.detaching.remove(instances)
+        for inst in instances:
+          self.instances.remove(inst)
     candidates = { thread for thread in self.waiting if thread.ready() }
     if candidates:
       thread = random.choice(list(candidates))
@@ -592,6 +676,7 @@ class CanonicalOptions(LiftLowerOptions):
   post_return: Optional[Callable] = None
   async_: bool = False
   callback: Optional[Callable] = None
+  fallible: bool = False
 
 ## Lifting and Lowering Context
 
@@ -600,12 +685,25 @@ class LiftLowerContext:
   opts: LiftLowerOptions
   inst: ComponentInstance
   borrow_scope: Optional[Task|Subtask]
+  taken: list[int]
+  added: list[int]
 
   def __init__(self, direction, opts, inst, borrow_scope = None):
     self.direction = direction
     self.opts = opts
     self.inst = inst
     self.borrow_scope = borrow_scope
+    self.taken = []
+    self.added = []
+
+  def take(self, i):
+    trap_if(i in self.taken, self.inst)
+    self.taken.append(i)
+
+  def remove_taken(self):
+    for i in self.taken:
+      self.inst.handles.remove(i)
+    self.taken = []
 
   def reverse_direction(self):
     new_direction = 'lift' if self.direction == 'lower' else 'lower'
@@ -621,14 +719,14 @@ class LiftLowerContext:
     ptr = None
     def on_resolve(result):
       nonlocal ptr
-      [ptr] = result
+      [ptr] = result or [None]
     assert(self.inst.may_leave)
     self.inst.may_leave = False
     self.inst.store.invoke(realloc, on_start, on_resolve)
     self.inst.may_leave = True
-    assert(ptr is not None)
-    trap_if(ptr != align_to(ptr, alignment))
-    trap_if(ptr + new_byte_length > len(self.opts.memory))
+    trap_if(ptr is None, self.inst)
+    trap_if(ptr != align_to(ptr, alignment), self.inst)
+    trap_if(ptr + new_byte_length > len(self.opts.memory), self.inst)
     return ptr
 
   def allocate(self, alignment, byte_length):
@@ -639,12 +737,14 @@ class LiftLowerContext:
 ### Table State
 
 class Table:
+  inst: Optional[ComponentInstance]
   array: list[any]
   free: list[int]
 
   MAX_LENGTH = 2**28 - 1
 
-  def __init__(self):
+  def __init__(self, inst = None):
+    self.inst = inst
     self.array = [None]
     self.free = []
 
@@ -654,8 +754,8 @@ class Table:
         yield e
 
   def get(self, i):
-    trap_if(i >= len(self.array))
-    trap_if(self.array[i] is None)
+    trap_if(i >= len(self.array), self.inst)
+    trap_if(self.array[i] is None, self.inst)
     return self.array[i]
 
   def add(self, e):
@@ -665,7 +765,7 @@ class Table:
       self.array[i] = e
     else:
       i = len(self.array)
-      trap_if(i > Table.MAX_LENGTH)
+      trap_if(i > Table.MAX_LENGTH, self.inst)
       self.array.append(e)
     return i
 
@@ -814,14 +914,17 @@ class Subtask(Waitable):
     CANCELLED_BEFORE_STARTED = 3
     CANCELLED_BEFORE_RETURNED = 4
 
+  inst: ComponentInstance
   state: State
   on_cancel: Optional[OnCancel]
   lenders: Optional[list[ResourceHandle]]
   cancellation_requested: bool
   flat_results: list[CoreValType]
 
-  def __init__(self):
+  def __init__(self, inst):
     Waitable.__init__(self)
+    self.inst = inst
+    inst.subtasks.add(self)
     self.state = Subtask.State.STARTING
     self.on_cancel = None
     self.lenders = []
@@ -855,6 +958,7 @@ class Subtask(Waitable):
     for h in self.lenders:
       h.num_lends -= 1
     self.lenders = None
+    self.inst.subtasks.remove(self)
 
   def resolve_delivered(self):
     assert(self.lenders is not None or self.resolved())
@@ -903,6 +1007,7 @@ class ReadableGuestBuffer(GuestBuffer, ReadableBuffer):
     assert(n <= self.remain())
     if self.t:
       vs = load_list_from_valid_range(self.cx, self.ptr, n, self.t)
+      self.cx.remove_taken()
       self.ptr += n * elem_size(self.cx, self.t)
     else:
       vs = n * [()]
@@ -913,6 +1018,7 @@ class WritableGuestBuffer(GuestBuffer, WritableBuffer):
   def write(self, vs):
     assert(len(vs) <= self.remain())
     if self.t:
+      self.cx.added = [i for v in vs for i in add_handles(self.cx.inst, v, self.t)]
       store_list_into_valid_range(self.cx, vs, self.ptr, self.t)
       self.ptr += len(vs) * elem_size(self.cx, self.t)
     else:
@@ -957,10 +1063,16 @@ class End(Waitable):
       trap_if(self.owner and self.owner is self.other.owner and not none_or_number_type(self.t))
       if buffer.remain() > 0 and self.other.buffer.remain() > 0:
         n = min(buffer.remain(), self.other.buffer.remain())
-        if is_read:
-          buffer.write(self.other.buffer.read(n))
-        else:
-          self.other.buffer.write(buffer.read(n))
+        try:
+          if is_read:
+            buffer.write(self.other.buffer.read(n))
+          else:
+            self.other.buffer.write(buffer.read(n))
+        except Trap:
+          if current_instance().is_locked_down():
+            raise
+          self.notify(buffer.progress)
+          return
         self.notify(buffer.progress)
         self.other.notify(self.other.buffer.progress)
         if self.other.buffer.remain() == 0:
@@ -1330,8 +1442,8 @@ def core_f64_reinterpret_i64(i):
 
 def convert_i32_to_char(cx, i):
   assert(i >= 0)
-  trap_if(i >= 0x110000)
-  trap_if(0xD800 <= i <= 0xDFFF)
+  trap_if(i >= 0x110000, cx.inst)
+  trap_if(0xD800 <= i <= 0xDFFF, cx.inst)
   return chr(i)
 
 String = tuple[str, str, int]
@@ -1369,19 +1481,19 @@ def load_string_from_range(cx, ptr, tagged_code_units) -> String:
         byte_length = tagged_code_units
         encoding = 'latin-1'
 
-  trap_if(byte_length > MAX_STRING_BYTE_LENGTH)
-  trap_if(ptr != align_to(ptr, alignment))
-  trap_if(ptr + byte_length > len(cx.opts.memory))
+  trap_if(byte_length > MAX_STRING_BYTE_LENGTH, cx.inst)
+  trap_if(ptr != align_to(ptr, alignment), cx.inst)
+  trap_if(ptr + byte_length > len(cx.opts.memory), cx.inst)
   try:
     s = cx.opts.memory[ptr : ptr+byte_length].decode(encoding)
   except UnicodeError:
-    trap()
+    trap(cx.inst)
 
   return (s, cx.opts.string_encoding, tagged_code_units)
 
 def lift_error_context(cx, i):
   errctx = cx.inst.handles.get(i)
-  trap_if(not isinstance(errctx, ErrorContext))
+  trap_if(not isinstance(errctx, ErrorContext), cx.inst)
   return errctx
 
 MAX_LIST_BYTE_LENGTH = (1 << 28) - 1
@@ -1396,9 +1508,9 @@ def load_list(cx, ptr, elem_type, maybe_length):
   return load_list_from_range(cx, begin, length, elem_type)
 
 def load_list_from_range(cx, ptr, length, elem_type):
-  trap_if(length * elem_size(cx, elem_type) > MAX_LIST_BYTE_LENGTH)
-  trap_if(ptr != align_to(ptr, alignment(cx, elem_type)))
-  trap_if(ptr + length * elem_size(cx, elem_type) > len(cx.opts.memory))
+  trap_if(length * elem_size(cx, elem_type) > MAX_LIST_BYTE_LENGTH, cx.inst)
+  trap_if(ptr != align_to(ptr, alignment(cx, elem_type)), cx.inst)
+  trap_if(ptr + length * elem_size(cx, elem_type) > len(cx.opts.memory), cx.inst)
   return load_list_from_valid_range(cx, ptr, length, elem_type)
 
 def load_list_from_valid_range(cx, ptr, length, elem_type):
@@ -1419,7 +1531,7 @@ def load_variant(cx, ptr, cases):
   disc_size = elem_size(cx, discriminant_type(cases))
   case_index = load_int(cx, ptr, disc_size)
   ptr += disc_size
-  trap_if(case_index >= len(cases))
+  trap_if(case_index >= len(cases), cx.inst)
   c = cases[case_index]
   ptr = align_to(ptr, max_case_alignment(cx, cases))
   if c.t is None:
@@ -1438,18 +1550,20 @@ def unpack_flags_from_int(i, labels):
   return record
 
 def lift_own(cx, i, ownt):
-  h = cx.inst.handles.remove(i)
-  trap_if(not isinstance(h, ResourceHandle))
-  trap_if(h.rt is not ownt.rt)
-  trap_if(h.num_lends != 0)
-  trap_if(not h.own)
+  h = cx.inst.handles.get(i)
+  trap_if(not isinstance(h, ResourceHandle), cx.inst)
+  trap_if(h.rt is not ownt.rt, cx.inst)
+  trap_if(h.num_lends != 0, cx.inst)
+  trap_if(not h.own, cx.inst)
+  cx.take(i)
   return h.rep_val
 
 def lift_borrow(cx, i, borrowt):
   assert(isinstance(cx.borrow_scope, Subtask))
   h = cx.inst.handles.get(i)
-  trap_if(not isinstance(h, ResourceHandle))
-  trap_if(h.rt is not borrowt.rt)
+  trap_if(not isinstance(h, ResourceHandle), cx.inst)
+  trap_if(h.rt is not borrowt.rt, cx.inst)
+  trap_if(i in cx.taken, cx.inst)
   cx.borrow_scope.add_lender(h)
   return h.rep_val
 
@@ -1461,12 +1575,13 @@ def lift_future(cx, i, t):
 
 def lift_async_value(ReadableEndT, cx, i, t):
   assert(not contains_borrow(t))
-  end = cx.inst.handles.remove(i)
-  trap_if(not isinstance(end, ReadableEndT))
-  trap_if(end.t != t)
-  trap_if(end.state != End.State.IDLE)
-  trap_if(end.in_waitable_set())
+  end = cx.inst.handles.get(i)
+  trap_if(not isinstance(end, ReadableEndT), cx.inst)
+  trap_if(end.t != t, cx.inst)
+  trap_if(end.state != End.State.IDLE, cx.inst)
+  trap_if(end.in_waitable_set(), cx.inst)
   assert(end.owner is cx.inst and end.index == i)
+  cx.take(i)
   end.owner = None
   end.index = None
   return end
@@ -1732,8 +1847,7 @@ def store_own(cx, rep_val, ptr, ownt):
   store_int(cx, add_own(cx, rep_val, ownt), ptr, 4)
 
 def add_own(cx, rep_val, ownt):
-  h = ResourceHandle(ownt.rt, rep_val, own = True)
-  return cx.inst.handles.add(h)
+  return cx.added.pop(0)
 
 def store_borrow(cx, rep_val, ptr, borrowt):
   if pass_rep_not_handle(cx, borrowt):
@@ -1758,9 +1872,7 @@ def lower_async_value(ReadableEndT, cx, end, t):
   assert(isinstance(end, ReadableEndT))
   assert(end.t == t)
   assert(end.state == End.State.IDLE)
-  end.owner = cx.inst
-  end.index = cx.inst.handles.add(end)
-  return end.index
+  return cx.added.pop(0)
 
 ## Flattening
 
@@ -1774,7 +1886,11 @@ def flatten_functype(cx, ft):
   if not cx.opts.async_:
     if len(flat_params) > MAX_FLAT_PARAMS:
       flat_params = [cx.opts.memory.ptr_type()]
-    if len(flat_results) > MAX_FLAT_RESULTS:
+    if cx.opts.fallible:
+      if len(flat_results) > 0:
+        flat_params += [cx.opts.memory.ptr_type()]
+      flat_results = ['i32']
+    elif len(flat_results) > MAX_FLAT_RESULTS:
       match cx.direction:
         case 'lift':
           flat_results = [cx.opts.memory.ptr_type()]
@@ -1938,7 +2054,7 @@ def lift_flat_variant(cx, vi, cases):
   flat_types = flatten_variant(cx, cases)
   assert(flat_types.pop(0) == 'i32')
   case_index = vi.next('i32')
-  trap_if(case_index >= len(cases))
+  trap_if(case_index >= len(cases), cx.inst)
   class CoerceValueIter:
     def next(self, want):
       have = flat_types.pop(0)
@@ -2056,17 +2172,23 @@ def lower_flat_borrow(cx, rep_val, borrowt):
 ## Lifting and Lowering Values
 
 def lift_flat_values(cx, max_flat, vi, ts):
+  assert(not cx.inst.is_locked_down())
   flat_types = flatten_types(cx, ts)
   if len(flat_types) > max_flat:
     ptr = vi.next(cx.opts.memory.ptr_type())
     tuple_type = TupleType(ts)
-    trap_if(ptr != align_to(ptr, alignment(cx, tuple_type)))
-    trap_if(ptr + elem_size(cx, tuple_type) > len(cx.opts.memory))
-    return list(load(cx, ptr, tuple_type).values())
+    trap_if(ptr != align_to(ptr, alignment(cx, tuple_type)), cx.inst)
+    trap_if(ptr + elem_size(cx, tuple_type) > len(cx.opts.memory), cx.inst)
+    vs = list(load(cx, ptr, tuple_type).values())
   else:
-    return [ lift_flat(cx, vi, t) for t in ts ]
+    vs = [ lift_flat(cx, vi, t) for t in ts ]
+  cx.remove_taken()
+  return vs
 
 def lower_flat_values(cx, max_flat, vs, ts, out_param = None):
+  cx.added = [i for v, t in zip(vs, ts) for i in add_handles(cx.inst, v, t)]
+  if cx.inst.is_locked_down():
+    return []
   flat_types = flatten_types(cx, ts)
   if len(flat_types) > max_flat:
     tuple_type = TupleType(ts)
@@ -2076,8 +2198,8 @@ def lower_flat_values(cx, max_flat, vs, ts, out_param = None):
       flat_vals = [ptr]
     else:
       ptr = out_param.next(cx.opts.memory.ptr_type())
-      trap_if(ptr != align_to(ptr, alignment(cx, tuple_type)))
-      trap_if(ptr + elem_size(cx, tuple_type) > len(cx.opts.memory))
+      trap_if(ptr != align_to(ptr, alignment(cx, tuple_type)), cx.inst)
+      trap_if(ptr + elem_size(cx, tuple_type) > len(cx.opts.memory), cx.inst)
       flat_vals = []
     store(cx, tuple_value, tuple_type, ptr)
   else:
@@ -2085,6 +2207,24 @@ def lower_flat_values(cx, max_flat, vs, ts, out_param = None):
     for i in range(len(vs)):
       flat_vals += lower_flat(cx, vs[i], ts[i])
   return flat_vals
+
+def add_handles(inst, v, t):
+  match despecialize(t):
+    case OwnType(rt)                 : return [inst.handles.add(ResourceHandle(rt, v, own = True))]
+    case StreamType() | FutureType() : return add_end(inst, v)
+    case ListType(u)                 : return [i for e in v for i in add_handles(inst, e, u)]
+    case RecordType(fields)          : return [i for f in fields for i in add_handles(inst, v[f.label], f.t)]
+    case VariantType(cases)          : return [i for c in cases if c.label in v and c.t
+                                                 for i in add_handles(inst, v[c.label], c.t)]
+    case _                           : return []
+
+def add_end(inst, end):
+  if inst.is_locked_down():
+    end.drop()
+    return []
+  end.owner = inst
+  end.index = inst.handles.add(end)
+  return [end.index]
 
 ## Canonical Definitions
 
@@ -2098,6 +2238,9 @@ def canon_lift(callee, ft, opts, inst, on_start, on_resolve) -> OnCancel:
     cx = LiftLowerContext('lift', opts, inst, task)
     flat_ft = flatten_functype(cx, ft)
     args = task.start()
+    if args is None:
+      task.exit_implicit_thread()
+      return
     flat_args = lower_flat_values(cx.reverse_direction(), MAX_FLAT_PARAMS, args, ft.param_types())
     assert(types_match_values(flat_ft.params, flat_args))
 
@@ -2157,7 +2300,9 @@ def canon_lift(callee, ft, opts, inst, on_start, on_resolve) -> OnCancel:
   if not ft.async_:
     while task.state != Task.State.RESOLVED:
       candidates = { t for t in inst.threads if t.ready() }
-      trap_if(not candidates)
+      if not candidates:
+        inst.zone.lock_down()
+        break
       random.choice(list(candidates)).resume()
   return task.request_cancellation
 
@@ -2187,7 +2332,7 @@ def canon_lower(callee, ft, opts, flat_args: list[CoreValType]) -> list[CoreValT
   thread = current_thread()
   trap_if(not thread.task.inst.may_leave)
 
-  subtask = Subtask()
+  subtask = Subtask(thread.task.inst)
   cx = LiftLowerContext('lower', opts, thread.task.inst, subtask)
   flat_ft = flatten_functype(cx, ft)
   assert(types_match_values(flat_ft.params, flat_args))
@@ -2195,7 +2340,7 @@ def canon_lower(callee, ft, opts, flat_args: list[CoreValType]) -> list[CoreValT
 
   if not opts.async_:
     max_flat_params = MAX_FLAT_PARAMS
-    max_flat_results = MAX_FLAT_RESULTS
+    max_flat_results = 0 if opts.fallible else MAX_FLAT_RESULTS
   else:
     max_flat_params = MAX_FLAT_ASYNC_PARAMS
     max_flat_results = 0
@@ -2206,12 +2351,15 @@ def canon_lower(callee, ft, opts, flat_args: list[CoreValType]) -> list[CoreValT
     maybe_on_progress()
     assert(subtask.state == Subtask.State.STARTING)
     subtask.state = Subtask.State.STARTED
+    if cx.inst.is_locked_down():
+      raise Trap()
     return lift_flat_values(cx.reverse_direction(), max_flat_params, flat_args, ft.param_types())
 
   def on_resolve(result):
     maybe_on_progress()
     if result is None:
-      assert(subtask.cancellation_requested)
+      if not (subtask.cancellation_requested or opts.fallible):
+        cx.inst.zone.lock_down()
       if subtask.state == Subtask.State.STARTING:
         subtask.resolve(Subtask.State.CANCELLED_BEFORE_STARTED, [])
       else:
@@ -2223,19 +2371,22 @@ def canon_lower(callee, ft, opts, flat_args: list[CoreValType]) -> list[CoreValT
       subtask.resolve(Subtask.State.RETURNED, flat_results)
 
   subtask.on_cancel = callee(on_start, on_resolve)
-  assert(ft.async_ or subtask.state == Subtask.State.RETURNED)
+  if cx.inst.is_locked_down():
+    raise Trap()
 
   if not opts.async_:
     if not subtask.resolved():
       thread.wait_until(subtask.resolved)
     subtask.deliver_resolve()
+    if opts.fallible:
+      return [subtask.state]
     assert(types_match_values(flat_ft.results, subtask.flat_results))
     return subtask.flat_results
   else:
     if subtask.resolved():
       subtask.deliver_resolve()
       assert(subtask.flat_results == [])
-      return [Subtask.State.RETURNED]
+      return [subtask.state]
     else:
       subtaski = thread.task.inst.handles.add(subtask)
       def on_progress():
@@ -2263,10 +2414,11 @@ def canon_resource_new(rt, rep_val):
 def canon_resource_drop(rt, i):
   inst = current_instance()
   trap_if(not inst.may_leave)
-  h = inst.handles.remove(i)
+  h = inst.handles.get(i)
   trap_if(not isinstance(h, ResourceHandle))
   trap_if(h.rt is not rt)
   trap_if(h.num_lends != 0)
+  inst.handles.remove(i)
   if h.own:
     assert(h.borrow_scope is None)
     opts = CanonicalOptions(async_ = False)
@@ -2276,7 +2428,7 @@ def canon_resource_drop(rt, i):
     else:
       dtor = lambda _: []
     callee = inst.store.lift(dtor, ft, opts, rt.impl_inst)
-    caller = inst.store.lower(callee, ft, opts, inst)
+    caller = inst.store.lower(callee, ft, CanonicalOptions(fallible = True), inst)
     caller([])
   else:
     h.borrow_scope.num_borrows -= 1
@@ -2428,6 +2580,8 @@ def canon_subtask_cancel(async_, i):
     subtask.cancellation_requested = True
     subtask.has_sync_waiter = True
     subtask.on_cancel()
+    if thread.task.inst.is_locked_down():
+      raise Trap()
     if not async_ and not subtask.resolved():
       thread.wait_until(subtask.resolved)
     subtask.has_sync_waiter = False
@@ -2551,11 +2705,12 @@ def canon_future_drop_writable(future_t, i):
 def drop(EndT, stream_or_future_t, i):
   inst = current_instance()
   trap_if(not inst.may_leave)
-  end = inst.handles.remove(i)
+  end = inst.handles.get(i)
   trap_if(not isinstance(end, EndT))
   trap_if(end.t != stream_or_future_t.t)
   trap_if(end.copying_or_cancelling())
   trap_if(isinstance(end, WritableFutureEnd) and end.state != End.State.DONE)
+  inst.handles.remove(i)
   end.drop()
   return []
 
@@ -2570,16 +2725,18 @@ def canon_future_forward(future_t, ri, wi):
 def forward(ReadableEndT, WritableEndT, stream_or_future_t, ri, wi):
   inst = current_instance()
   trap_if(not inst.may_leave)
-  readable_end = inst.handles.remove(ri)
+  readable_end = inst.handles.get(ri)
   trap_if(not isinstance(readable_end, ReadableEndT))
   trap_if(readable_end.t != stream_or_future_t.t)
   trap_if(readable_end.state != End.State.IDLE)
   trap_if(readable_end.in_waitable_set())
-  writable_end = inst.handles.remove(wi)
+  writable_end = inst.handles.get(wi)
   trap_if(not isinstance(writable_end, WritableEndT))
   trap_if(writable_end.t != stream_or_future_t.t)
   trap_if(writable_end.state != End.State.IDLE)
   trap_if(writable_end.in_waitable_set())
+  inst.handles.remove(ri)
+  inst.handles.remove(wi)
   End.forward(readable_end, writable_end)
   return []
 
